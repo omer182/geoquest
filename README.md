@@ -1,5 +1,7 @@
 # GeoQuest 🌍
 
+[![Ko-fi](https://img.shields.io/badge/Ko--fi-Support%20me-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/omer182)
+
 A real-time multiplayer geography game where you race to pin cities on a map. Test your geography knowledge in fast-paced 5-round matches with friends.
 
 ## Features
