@@ -88,7 +88,7 @@ export default function MainMenu({ onSinglePlayer, onMultiplayer, onPaintTheMap,
       <p className="mt-5 text-center text-xs font-medium text-ink/60">
         Built by Rio <span aria-hidden="true">·</span>{' '}
         <a
-          href="https://ko-fi.com/omer182"
+          href="https://ko-fi.com/riothefirst"
           target="_blank"
           rel="noopener noreferrer"
           className="underline-offset-2 transition-colors hover:text-ink hover:underline"
