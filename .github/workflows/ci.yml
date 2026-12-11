@@ -16,7 +16,7 @@ jobs:
       packages: write
     with:
       image: ghcr.io/omer182/geoquest-frontend
-      test-command: npm ci && npm run type-check && npm run test:run
+      test-command: npm ci && (cd backend && npm ci) && npm run type-check && npm run test:run
       build-args: VITE_WEBSOCKET_URL=https://api-geoquest.omersher.com
     secrets:
       HS_RELEASE_SECRET: ${{ secrets.HS_RELEASE_SECRET }}
