@@ -1,0 +1,31 @@
+# Test, build the image, and on a v* tag publish a release and announce it.
+# The pipeline itself is shared: https://github.com/omer182/.github/blob/main/.github/workflows/release.yml
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  frontend:
+    uses: omer182/.github/.github/workflows/release.yml@main
+    permissions:
+      contents: write
+      packages: write
+    with:
+      image: ghcr.io/omer182/geoquest-frontend
+      test-command: npm ci && npm run type-check && npm run test:run
+      build-args: VITE_WEBSOCKET_URL=https://api-geoquest.omersher.com
+    secrets:
+      HS_RELEASE_SECRET: ${{ secrets.HS_RELEASE_SECRET }}
+  backend:
+    uses: omer182/.github/.github/workflows/release.yml@main
+    permissions:
+      contents: write
+      packages: write
+    with:
+      image: ghcr.io/omer182/geoquest-backend
+      context: backend
+      release: false
