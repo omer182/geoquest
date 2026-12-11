@@ -3,7 +3,12 @@ import { createServer } from 'http';
 import { Server } from 'socket.io';
 import cors from 'cors';
 import dotenv from 'dotenv';
-import { registerSocketHandlers, getRoomStats } from './handlers/socketHandlers.js';
+import {
+  registerSocketHandlers,
+  attachRoomCleanup,
+  getRoomStats,
+} from './handlers/socketHandlers.js';
+import { LIMITS, IpLimiter, ipLimitMiddleware } from './security.js';
 
 // Load environment variables
 dotenv.config();
@@ -26,6 +31,16 @@ if (!process.env.CORS_ORIGIN) {
 const app = express();
 const httpServer = createServer(app);
 
+// Don't advertise the framework, and send basic hardening headers
+app.disable('x-powered-by');
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-site');
+  next();
+});
+
 // Configure CORS for Express
 app.use(
   cors({
@@ -33,9 +48,6 @@ app.use(
     credentials: true,
   })
 );
-
-// Parse JSON bodies
-app.use(express.json());
 
 // Configure Socket.IO with enhanced settings
 const io = new Server(httpServer, {
@@ -49,19 +61,32 @@ const io = new Server(httpServer, {
   pingTimeout: 10000, // Wait 10 seconds for pong before considering connection dead
   // Transport configuration
   transports: ['websocket', 'polling'],
+  // Real messages are a few hundred bytes; refuse anything large
+  maxHttpBufferSize: LIMITS.maxMessageBytes,
 });
+
+// Per-IP connection limits (loose backstop behind the per-socket limits)
+io.use(ipLimitMiddleware(new IpLimiter()));
+
+// Let room cleanup see which players are connected, and tell rooms about removals
+attachRoomCleanup(io);
 
 // Basic health check endpoint
 app.get('/health', (req, res) => {
   res.json({
     status: 'ok',
     timestamp: new Date().toISOString(),
-    uptime: process.uptime(),
   });
 });
 
-// Stats endpoint for monitoring
+// Stats endpoint for monitoring. Internal only: a request that came in
+// through the reverse proxy (Cloudflare / Traefik add these headers) gets a 404.
 app.get('/stats', (req, res) => {
+  if (req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for']) {
+    res.status(404).json({ error: 'Not found' });
+    return;
+  }
+
   const stats = getRoomStats();
   res.json({
     ...stats,

@@ -93,6 +93,12 @@ export interface Session {
    * Timestamp of last activity
    */
   lastActivityAt: number;
+
+  /**
+   * Secret that lets the player take their seat back after a reconnect.
+   * Never broadcast; only sent to the player it belongs to.
+   */
+  reconnectToken: string;
 }
 
 /**
@@ -113,6 +119,8 @@ export enum SocketErrorCode {
   VALIDATION_ERROR = 'VALIDATION_ERROR',
   INTERNAL_ERROR = 'INTERNAL_ERROR',
   GAME_NOT_FOUND = 'GAME_NOT_FOUND',
+  RATE_LIMITED = 'RATE_LIMITED',
+  SERVER_BUSY = 'SERVER_BUSY',
 }
 
 /**
@@ -156,6 +164,12 @@ export interface JoinRoomRequest {
    * Player name
    */
   playerName: string;
+
+  /**
+   * Reconnect token from an earlier create/join, to take the same seat back
+   * after a dropped connection
+   */
+  reconnectToken?: string;
 }
 
 /**
@@ -188,9 +202,9 @@ export interface PlayerReadyRequest {
  */
 export interface RestoreSessionRequest {
   /**
-   * Previous socket ID
+   * Reconnect token received when creating or joining the room
    */
-  previousSocketId: string;
+  reconnectToken: string;
 
   /**
    * Room code
@@ -208,9 +222,9 @@ export interface RoundPlayerReadyRequest {
   roomCode: string;
 
   /**
-   * Player ID who clicked continue
+   * Ignored by the server: the player is always the calling socket
    */
-  playerId: string;
+  playerId?: string;
 }
 
 // ============================================
@@ -230,6 +244,11 @@ export interface RoomCreatedResponse {
    * Your player info
    */
   player: Player;
+
+  /**
+   * Secret for taking this seat back after a reconnect (keep it private)
+   */
+  reconnectToken?: string;
 }
 
 /**
@@ -245,6 +264,11 @@ export interface RoomJoinedResponse {
    * Your player info
    */
   player: Player;
+
+  /**
+   * Secret for taking this seat back after a reconnect (keep it private)
+   */
+  reconnectToken?: string;
 }
 
 /**
@@ -320,6 +344,11 @@ export interface SessionRestoredResponse {
    * Your restored player info
    */
   player: Player;
+
+  /**
+   * Secret for taking this seat back after a reconnect (keep it private)
+   */
+  reconnectToken?: string;
 
   /**
    * Whether you reconnected successfully

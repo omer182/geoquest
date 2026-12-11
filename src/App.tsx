@@ -13,6 +13,8 @@ import { getRegion, type RegionId } from './data/regions';
 import { loadProgress } from './utils/progress';
 import { WebSocketProvider } from './context/WebSocketContext';
 import { GameProvider, useGame } from './context/GameContext';
+import { useSocket } from './hooks/useSocket';
+import { leaveRoomOnServer } from './utils/leaveRoom';
 import { ConnectionStatus } from './components/ConnectionStatus';
 import AtlasScreen, { AtlasHeading } from './components/ui/AtlasScreen';
 
@@ -34,6 +36,18 @@ type AppScreen =
  */
 function AppContent() {
   const { state, dispatch } = useGame();
+  const { socket } = useSocket();
+
+  /**
+   * Safety net for every way out of a multiplayer screen: if this tab is
+   * still in a room, tell the server before dropping it locally.
+   */
+  const leaveRoomIfAny = () => {
+    if (state.currentRoom) {
+      leaveRoomOnServer(socket, state.currentRoom.code);
+      dispatch({ type: 'LEAVE_ROOM' });
+    }
+  };
   const [currentScreen, setCurrentScreen] = useState<AppScreen>('main-menu');
   const [urlRoomCode, setUrlRoomCode] = useState<string | null>(null);
   const [paintRegion, setPaintRegion] = useState<RegionId | null>(null);
@@ -87,8 +101,14 @@ function AppContent() {
   };
 
   const handleBackToMainMenu = () => {
+    leaveRoomIfAny();
     dispatch({ type: 'LEAVE_ROOM' });
     setCurrentScreen('main-menu');
+  };
+
+  const handleBackToMultiplayerMenuFromGame = () => {
+    leaveRoomIfAny();
+    setCurrentScreen('multiplayer-submenu');
   };
 
   const handleBackToMultiplayerMenu = () => {
@@ -159,7 +179,7 @@ function AppContent() {
       return <RoomLobby onGameStart={handleGameStart} onLeave={handleBackToMainMenu} />;
 
     case 'game':
-      return <Game onBackToMainMenu={handleBackToMainMenu} onBackToLobby={() => setCurrentScreen('multiplayer-submenu')} />;
+      return <Game onBackToMainMenu={handleBackToMainMenu} onBackToLobby={handleBackToMultiplayerMenuFromGame} />;
 
     case 'about':
       return (

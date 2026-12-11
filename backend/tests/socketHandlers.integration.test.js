@@ -367,7 +367,7 @@ describe('Socket.IO Event Handlers Integration', () => {
   });
 
   describe('Session Restoration', () => {
-    let roomCode, oldSocketId;
+    let roomCode, reconnectToken;
 
     beforeEach((done) => {
       clientSocket = ioClient(`http://localhost:${serverPort}`, {
@@ -375,12 +375,12 @@ describe('Socket.IO Event Handlers Integration', () => {
       });
 
       clientSocket.on('connect', () => {
-        oldSocketId = clientSocket.id;
         clientSocket.emit(
           SOCKET_EVENTS.CREATE_ROOM,
           { playerName: 'Host' },
           (response) => {
             roomCode = response.data.room.code;
+            reconnectToken = response.data.reconnectToken;
             done();
           }
         );
@@ -398,7 +398,7 @@ describe('Socket.IO Event Handlers Integration', () => {
       newClient.on('connect', () => {
         newClient.emit(
           SOCKET_EVENTS.RESTORE_SESSION,
-          { previousSocketId: oldSocketId, roomCode },
+          { reconnectToken, roomCode },
           (response) => {
             expect(response.success).toBe(true);
             expect(response.data.reconnected).toBe(true);
@@ -420,7 +420,7 @@ describe('Socket.IO Event Handlers Integration', () => {
       newClient.on('connect', () => {
         newClient.emit(
           SOCKET_EVENTS.RESTORE_SESSION,
-          { previousSocketId: 'invalid-socket', roomCode },
+          { reconnectToken: 'invalid-token', roomCode },
           (response) => {
             expect(response.success).toBe(false);
             expect(response.error.code).toBe('UNAUTHORIZED');
@@ -457,7 +457,7 @@ describe('Socket.IO Event Handlers Integration', () => {
               newClient.on('connect', () => {
                 newClient.emit(
                   SOCKET_EVENTS.RESTORE_SESSION,
-                  { previousSocketId: socketId, roomCode: null },
+                  { reconnectToken: socketId, roomCode: null },
                   (response) => {
                     // Session should still exist (even if restore fails due to missing roomCode)
                     newClient.disconnect();

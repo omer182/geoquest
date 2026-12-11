@@ -17,6 +17,9 @@ export var SocketErrorCode;
     SocketErrorCode["GAME_IN_PROGRESS"] = "GAME_IN_PROGRESS";
     SocketErrorCode["VALIDATION_ERROR"] = "VALIDATION_ERROR";
     SocketErrorCode["INTERNAL_ERROR"] = "INTERNAL_ERROR";
+    SocketErrorCode["GAME_NOT_FOUND"] = "GAME_NOT_FOUND";
+    SocketErrorCode["RATE_LIMITED"] = "RATE_LIMITED";
+    SocketErrorCode["SERVER_BUSY"] = "SERVER_BUSY";
 })(SocketErrorCode || (SocketErrorCode = {}));
 // ============================================
 // Event Name Constants
@@ -48,10 +51,13 @@ export const SOCKET_EVENTS = {
     PLAYER_LEFT: 'player:left',
     PLAYER_READY_CHANGED: 'player:readyChanged',
     SESSION_RESTORED: 'session:restored',
-    // Future game events (placeholders for Phase 4)
+    // Game events
     GAME_START: 'game:start',
     GAME_ROUND_START: 'game:roundStart',
     GAME_GUESS_SUBMITTED: 'game:guessSubmitted',
     GAME_ROUND_COMPLETE: 'game:roundComplete',
     GAME_COMPLETE: 'game:complete',
+    // Round advancement events
+    ROUND_PLAYER_READY: 'round:player_ready',
+    ROUND_ALL_READY: 'round:all_ready',
 };

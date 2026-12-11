@@ -249,7 +249,8 @@ describe('RoomManager', () => {
     });
 
     it('should restore session with new socket ID', () => {
-      const result = roomManager.restoreSession('host-socket', 'new-socket-id', roomCode);
+      const token = roomManager.getReconnectToken('host-socket');
+      const result = roomManager.restoreSession(token, 'new-socket-id', roomCode);
 
       expect(result).toBeDefined();
       expect(result.player.id).toBe('new-socket-id');
@@ -260,10 +261,21 @@ describe('RoomManager', () => {
 
       expect(oldSession).toBeUndefined();
       expect(newSession).toBeDefined();
+
+      // The token keeps working for the next reconnect
+      expect(roomManager.getReconnectToken('new-socket-id')).toBe(token);
+    });
+
+    it('should not accept a socket ID in place of the reconnect token', () => {
+      const result = roomManager.restoreSession('host-socket', 'new-socket-id', roomCode);
+
+      expect(result).toBeNull();
+      expect(roomManager.getSession('host-socket')).toBeDefined();
     });
 
     it('should fail restoration with wrong room code', () => {
-      const result = roomManager.restoreSession('host-socket', 'new-socket-id', 'WRONG');
+      const token = roomManager.getReconnectToken('host-socket');
+      const result = roomManager.restoreSession(token, 'new-socket-id', 'WRONG');
 
       expect(result).toBeNull();
     });
@@ -279,7 +291,8 @@ describe('RoomManager', () => {
       // Manually expire the session
       session.lastActivityAt = Date.now() - (6 * 60 * 1000); // 6 minutes ago
 
-      const result = roomManager.restoreSession('host-socket', 'new-socket-id', roomCode);
+      const token = roomManager.getReconnectToken('host-socket');
+      const result = roomManager.restoreSession(token, 'new-socket-id', roomCode);
 
       expect(result).toBeNull();
     });

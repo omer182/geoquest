@@ -17,8 +17,11 @@ ARG VITE_WEBSOCKET_URL
 ENV VITE_WEBSOCKET_URL=${VITE_WEBSOCKET_URL}
 RUN npm run build
 
-# Install serve to run the production build
-RUN npm install -g serve
+# Install serve to run the production build (pinned to a major version)
+RUN npm install -g serve@14
+
+# Run as the unprivileged "node" user that ships with the image
+USER node
 
 EXPOSE 5000
 

@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { useSocket } from '../hooks/useSocket';
 import { useGame } from '../context/GameContext';
 import { SOCKET_EVENTS } from '../types/socket-events';
+import { saveReconnectToken } from '../utils/reconnectToken';
 import AtlasScreen, { AtlasHeading } from './ui/AtlasScreen';
 
 interface CreateRoomProps {
@@ -46,6 +47,9 @@ export default function CreateRoom({ onRoomCreated, onBack }: CreateRoomProps) {
         setIsCreating(false);
 
         if (response.success && response.data) {
+          // Keep the secret that lets this tab take its seat back after a reconnect
+          saveReconnectToken(response.data.room?.code, response.data.reconnectToken);
+
           // Update game context with room and player data
           dispatch({
             type: 'JOIN_ROOM',

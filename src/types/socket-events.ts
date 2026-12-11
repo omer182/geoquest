@@ -112,6 +112,9 @@ export enum SocketErrorCode {
   GAME_IN_PROGRESS = 'GAME_IN_PROGRESS',
   VALIDATION_ERROR = 'VALIDATION_ERROR',
   INTERNAL_ERROR = 'INTERNAL_ERROR',
+  GAME_NOT_FOUND = 'GAME_NOT_FOUND',
+  RATE_LIMITED = 'RATE_LIMITED',
+  SERVER_BUSY = 'SERVER_BUSY',
 }
 
 /**
@@ -155,6 +158,12 @@ export interface JoinRoomRequest {
    * Player name
    */
   playerName: string;
+
+  /**
+   * Reconnect token from an earlier create/join, to take the same seat back
+   * after a dropped connection
+   */
+  reconnectToken?: string;
 }
 
 /**
@@ -187,9 +196,9 @@ export interface PlayerReadyRequest {
  */
 export interface RestoreSessionRequest {
   /**
-   * Previous socket ID
+   * Reconnect token received when creating or joining the room
    */
-  previousSocketId: string;
+  reconnectToken: string;
 
   /**
    * Room code
@@ -214,6 +223,11 @@ export interface RoomCreatedResponse {
    * Your player info
    */
   player: Player;
+
+  /**
+   * Secret for taking this seat back after a reconnect (keep it private)
+   */
+  reconnectToken?: string;
 }
 
 /**
@@ -229,6 +243,11 @@ export interface RoomJoinedResponse {
    * Your player info
    */
   player: Player;
+
+  /**
+   * Secret for taking this seat back after a reconnect (keep it private)
+   */
+  reconnectToken?: string;
 }
 
 /**
@@ -304,6 +323,11 @@ export interface SessionRestoredResponse {
    * Your restored player info
    */
   player: Player;
+
+  /**
+   * Secret for taking this seat back after a reconnect (keep it private)
+   */
+  reconnectToken?: string;
 
   /**
    * Whether you reconnected successfully

@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { useSocket } from '../hooks/useSocket';
 import { useGame } from '../context/GameContext';
 import { SOCKET_EVENTS } from '../types/socket-events';
+import { loadReconnectToken, saveReconnectToken } from '../utils/reconnectToken';
 import AtlasScreen, { AtlasHeading } from './ui/AtlasScreen';
 
 interface JoinRoomProps {
@@ -60,13 +61,22 @@ export default function JoinRoom({ onRoomJoined, onBack }: JoinRoomProps) {
     setIsJoining(true);
     setError(null);
 
+    // If this tab already holds a seat in that room (e.g. the page was
+    // refreshed), offer its token so the server restores the seat instead of
+    // adding a second one. A token for any other room is never sent.
+    const code = roomCode.trim();
+    const reconnectToken = loadReconnectToken(code) ?? undefined;
+
     socket.emit(
       SOCKET_EVENTS.JOIN_ROOM,
-      { roomCode: roomCode.trim(), playerName: playerName.trim() },
+      { roomCode: code, playerName: playerName.trim(), reconnectToken },
       (response) => {
         setIsJoining(false);
 
         if (response.success && response.data) {
+          // Keep the secret that lets this tab take its seat back after a reconnect
+          saveReconnectToken(response.data.room?.code, response.data.reconnectToken);
+
           // Update game context with room and player data
           dispatch({
             type: 'JOIN_ROOM',

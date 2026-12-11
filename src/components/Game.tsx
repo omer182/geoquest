@@ -11,6 +11,8 @@ import MuteButton from './MuteButton';
 import { useSocket } from '../hooks/useSocket';
 import { useSocketEvent } from '../hooks/useSocketEvent';
 import { SOCKET_EVENTS } from '../types/socket-events';
+import { useRoomRejoin } from '../hooks/useRoomRejoin';
+import { leaveRoomOnServer } from '../utils/leaveRoom';
 import { toast } from 'sonner';
 import InteractiveMap from './InteractiveMap';
 import GameInfoCard from './GameInfoCard';
@@ -40,6 +42,18 @@ function GameContent({ onBackToMainMenu, onBackToLobby }: GameProps) {
   const { state, dispatch } = useGame();
   const { state: socketState } = useSocket();
   const socket = socketState.socket;
+
+  // Take the seat back automatically after a dropped connection mid-game
+  useRoomRejoin('Game');
+
+  /**
+   * Leave the multiplayer room for good: tell the server (so it stops waiting
+   * for this player), forget the reconnect token, then reset local state.
+   */
+  const leaveMultiplayerRoom = () => {
+    leaveRoomOnServer(socket, state.currentRoom?.code);
+    dispatch({ type: 'LEAVE_ROOM' });
+  };
 
   const [currentGuess, setCurrentGuess] = useState<{ lat: number; lng: number } | null>(null);
   const [mapKey, setMapKey] = useState(0); // Key to force map remount
@@ -638,7 +652,10 @@ function GameContent({ onBackToMainMenu, onBackToLobby }: GameProps) {
               }
               targetLocation={
                 state.gameStatus === GameStatus.ROUND_COMPLETE && currentCity
-                  ? { lat: currentCity.latitude, lng: currentCity.longitude }
+                  ? state.gameMode === 'multiplayer'
+                    ? // Multiplayer: the server only reveals the city's location with the round results
+                      (state.currentCityLocation ?? undefined)
+                    : { lat: currentCity.latitude, lng: currentCity.longitude }
                   : undefined
               }
               showLine={state.gameStatus === GameStatus.ROUND_COMPLETE}
@@ -680,7 +697,7 @@ function GameContent({ onBackToMainMenu, onBackToLobby }: GameProps) {
                     onClick={() => {
                       // Reset game state before going back to main menu
                       if (state.gameMode === 'multiplayer') {
-                        dispatch({ type: 'LEAVE_ROOM' });
+                        leaveMultiplayerRoom();
                       } else {
                         // Reset single-player game state to READY
                         dispatch({ type: 'RESET_GAME' });
@@ -699,7 +716,7 @@ function GameContent({ onBackToMainMenu, onBackToLobby }: GameProps) {
                     onClick={() => {
                       // Reset game state before going back to main menu
                       if (state.gameMode === 'multiplayer') {
-                        dispatch({ type: 'LEAVE_ROOM' });
+                        leaveMultiplayerRoom();
                       } else {
                         // Reset single-player game state to READY
                         dispatch({ type: 'RESET_GAME' });
@@ -861,6 +878,7 @@ function GameContent({ onBackToMainMenu, onBackToLobby }: GameProps) {
                 });
               }}
               onLeaveRoom={() => {
+                leaveMultiplayerRoom();
                 if (onBackToLobby) {
                   onBackToLobby();
                 }
@@ -891,7 +909,14 @@ function GameContent({ onBackToMainMenu, onBackToLobby }: GameProps) {
         isOpen={showDisconnectedModal}
         playerName={disconnectedPlayerName}
         onClose={() => setShowDisconnectedModal(false)}
-        onLeaveRoom={onBackToLobby}
+        onLeaveRoom={
+          onBackToLobby
+            ? () => {
+                leaveMultiplayerRoom();
+                onBackToLobby();
+              }
+            : undefined
+        }
         remainingPlayersCount={state.currentRoom?.players.length || 1}
       />
       </div>

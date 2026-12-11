@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useCallback } from 'react';
 import { useSocket } from '../hooks/useSocket';
 import { useSocketEvent } from '../hooks/useSocketEvent';
 import { useGame } from '../context/GameContext';
@@ -7,6 +7,8 @@ import { Room } from '../types/socket-events';
 import { DifficultyLevel } from '../types/game';
 import { City } from '../types/city';
 import AtlasScreen, { AtlasHeading } from './ui/AtlasScreen';
+import { clearReconnectToken } from '../utils/reconnectToken';
+import { useRoomRejoin } from '../hooks/useRoomRejoin';
 
 interface RoomLobbyProps {
   onGameStart: () => void;
@@ -19,7 +21,7 @@ interface RoomLobbyProps {
  * Optimized for mobile (390px width minimum)
  */
 export default function RoomLobby({ onGameStart, onLeave }: RoomLobbyProps) {
-  const { state: socketState, socket } = useSocket();
+  const { socket } = useSocket();
   const { state: gameState, dispatch } = useGame();
   const [isCopied, setIsCopied] = useState(false);
   const [showLeaveConfirm, setShowLeaveConfirm] = useState(false);
@@ -30,50 +32,8 @@ export default function RoomLobby({ onGameStart, onLeave }: RoomLobbyProps) {
   const currentPlayer = gameState.currentPlayer;
   const isHost = currentPlayer?.isHost || false;
 
-  // Handle automatic room rejoin on reconnection
-  useEffect(() => {
-    if (!socket || !currentRoom || !currentPlayer) return;
-
-    // Check if we just reconnected (socket is connected but we have a previous socket ID stored)
-    const previousSocketId = sessionStorage.getItem('previous_socket_id');
-    if (!previousSocketId || socketState.connectionStatus !== 'connected') return;
-
-    // Consume the stored ID up front so this effect can't fire the rejoin twice
-    sessionStorage.removeItem('previous_socket_id');
-
-    // Stale ID (e.g. from an earlier connection): we're already in this room
-    // under the current socket, so there is nothing to restore
-    if (previousSocketId === socket.id || currentPlayer.id === socket.id) return;
-
-    console.log('[RoomLobby] Detected reconnection, attempting to rejoin room', {
-      roomCode: currentRoom.code,
-      previousSocketId,
-      newSocketId: socket.id
-    });
-
-    // Rejoin the room with previous socket ID for session restoration
-    socket.emit(
-      SOCKET_EVENTS.JOIN_ROOM,
-      {
-        roomCode: currentRoom.code,
-        playerName: currentPlayer.name,
-        previousSocketId: previousSocketId,
-      },
-      (response: any) => {
-        if (response.success) {
-          console.log('[RoomLobby] Successfully rejoined room after reconnection', response.data);
-
-          // Update local state with rejoined room
-          dispatch({
-            type: 'UPDATE_ROOM',
-            payload: { room: response.data.room },
-          });
-        } else {
-          console.error('[RoomLobby] Failed to rejoin room:', response.error);
-        }
-      }
-    );
-  }, [socketState.connectionStatus, socket, currentRoom, currentPlayer, dispatch]);
+  // Take the seat back automatically after a dropped connection
+  useRoomRejoin('RoomLobby');
 
   // Listen for room updates
   useSocketEvent<{ room: Room }>(SOCKET_EVENTS.ROOM_UPDATED, (data) => {
@@ -222,6 +182,7 @@ export default function RoomLobby({ onGameStart, onLeave }: RoomLobbyProps) {
 
     socket.emit(SOCKET_EVENTS.LEAVE_ROOM, { roomCode: currentRoom.code }, (response) => {
       if (response.success || response.error?.code === 'ROOM_NOT_FOUND') {
+        clearReconnectToken();
         dispatch({ type: 'LEAVE_ROOM' });
         onLeave();
       }

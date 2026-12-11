@@ -49,6 +49,9 @@ export class GameSession {
     this.currentRound = 1;
     this.totalRounds = 5;
 
+    // 'guessing' while a round is open, 'results' between rounds, 'finished' after the last
+    this.phase = 'guessing';
+
     // Round-specific state
     this.roundGuesses = new Map(); // Map<socketId, {guess, distance, score, timeBonus, timestamp, submittedAt}>
     this.roundStartTime = null;
@@ -85,9 +88,80 @@ export class GameSession {
    */
   startRound() {
     this.roundStartTime = Date.now();
+    this.phase = 'guessing';
     this.roundGuesses.clear();
     this.readyPlayers.clear(); // Reset ready players for new round
     return this.roundStartTime;
+  }
+
+  /**
+   * Close the current round: guesses are no longer accepted, results are showing
+   */
+  beginResults() {
+    this.phase = 'results';
+  }
+
+  /**
+   * Mark the game as over
+   */
+  finish() {
+    this.phase = 'finished';
+  }
+
+  /**
+   * Whether this socket is a player in the game
+   * @param {string} socketId
+   * @returns {boolean}
+   */
+  hasPlayer(socketId) {
+    return this.playerData.has(socketId);
+  }
+
+  /**
+   * Whether this player already submitted a guess this round
+   * @param {string} socketId
+   * @returns {boolean}
+   */
+  hasGuessed(socketId) {
+    return this.roundGuesses.has(socketId);
+  }
+
+  /**
+   * Move a player's state to a new socket ID (reconnection)
+   * @param {string} oldId - Previous socket ID
+   * @param {string} newId - New socket ID
+   */
+  renamePlayer(oldId, newId) {
+    if (oldId === newId || !this.playerData.has(oldId)) return;
+
+    const moveKey = (map) => {
+      if (map.has(oldId)) {
+        map.set(newId, map.get(oldId));
+        map.delete(oldId);
+      }
+    };
+
+    const data = this.playerData.get(oldId);
+    data.id = newId;
+    moveKey(this.playerData);
+    moveKey(this.playerScores);
+    moveKey(this.roundGuesses);
+
+    if (this.readyPlayers.delete(oldId)) {
+      this.readyPlayers.add(newId);
+    }
+  }
+
+  /**
+   * Stop waiting for a player who left the room. Their scores so far stay in
+   * the standings.
+   * @param {string} socketId - Socket ID of the player who left
+   */
+  removePlayer(socketId) {
+    this.playerData.delete(socketId);
+    this.readyPlayers.delete(socketId);
+    // Their guess must not count towards "everyone has guessed"
+    this.roundGuesses.delete(socketId);
   }
 
   /**
@@ -291,6 +365,7 @@ export class GameSession {
     }
 
     this.currentRound++;
+    this.phase = 'guessing';
     this.roundGuesses.clear();
     this.roundStartTime = null;
     this.readyPlayers.clear(); // Reset ready players for new round

@@ -2,12 +2,419 @@
  * Socket.IO Event Handlers
  *
  * Handles all WebSocket events for multiplayer functionality.
+ *
+ * The API is public and has no login, so every handler follows the same rules:
+ * - the room and the player always come from the calling socket's own session,
+ *   never from IDs in the payload;
+ * - every value in the payload is validated before it is stored or broadcast;
+ * - only the app's own errors are sent back, never internal exception text.
  */
 
 import { roomManager } from '../../services/RoomManager.js';
 import { SOCKET_EVENTS } from '../../types/socket-events.js';
 import { gameSessionManager } from '../../services/GameSessionManager.js';
-import { selectRandomCities } from '../../data/cities.js';
+import { selectRandomCities, DIFFICULTY_LEVELS } from '../../data/cities.js';
+import { LIMITS, TokenBucket, cleanGuess, cleanPlayerName, cleanRoomCode } from '../security.js';
+
+const ALLOWED_TIMER_DURATIONS = [15, 30, 45, 60];
+const DEFAULT_DIFFICULTY = 'medium';
+
+/** Error codes that may be shown to a client together with their message */
+const CLIENT_ERROR_CODES = new Set([
+  'ROOM_NOT_FOUND',
+  'ROOM_FULL',
+  'INVALID_ROOM_CODE',
+  'PLAYER_NOT_FOUND',
+  'UNAUTHORIZED',
+  'GAME_IN_PROGRESS',
+  'GAME_NOT_FOUND',
+  'VALIDATION_ERROR',
+  'RATE_LIMITED',
+  'SERVER_BUSY',
+]);
+
+/**
+ * Rematch state per room. Kept here, not on the room object, because rooms
+ * are broadcast to clients and timers cannot be serialised.
+ * @type {Map<string, {room: object, requests: Set<string>, interval: NodeJS.Timeout|null}>}
+ */
+const rematchStates = new Map();
+
+/** Build one of the app's own errors (safe to show to the client) */
+function appError(code, message) {
+  return { code, message };
+}
+
+/**
+ * Turn anything that was thrown into a response for the client. Unexpected
+ * exceptions are logged in full on the server and reported generically.
+ */
+function toClientError(error, fallbackMessage, context) {
+  const isAppError =
+    error &&
+    typeof error === 'object' &&
+    !(error instanceof Error) &&
+    typeof error.code === 'string' &&
+    typeof error.message === 'string' &&
+    CLIENT_ERROR_CODES.has(error.code);
+
+  if (isAppError) {
+    console.log(`[Socket] ${context}: ${error.code}`);
+    return { code: error.code, message: error.message };
+  }
+
+  console.error(`[Socket] ${context}:`, error);
+  return { code: 'INTERNAL_ERROR', message: fallbackMessage };
+}
+
+/** Call the client's acknowledgement callback, if it sent one */
+function ack(callback, payload) {
+  if (typeof callback === 'function') {
+    callback(payload);
+  }
+}
+
+/** Answer a failed request through the callback, or through room:error */
+function sendError(socket, callback, errorResponse, { emitFallback = true } = {}) {
+  if (typeof callback === 'function') {
+    callback({ success: false, error: errorResponse });
+  } else if (emitFallback) {
+    socket.emit(SOCKET_EVENTS.ROOM_ERROR, errorResponse);
+  }
+}
+
+/**
+ * Resolve the room and player the calling socket belongs to. This is the only
+ * way handlers find "the room": a room code in the payload is merely checked
+ * against it, so a socket can never act on a room it is not in.
+ * @returns {{room: object, player: object, roomCode: string}}
+ */
+function requireMember(socket, request) {
+  const session = roomManager.getSession(socket.id);
+  if (!session) {
+    throw appError('UNAUTHORIZED', 'You are not in a room');
+  }
+
+  if (request?.roomCode !== undefined && String(request.roomCode) !== session.roomCode) {
+    throw appError('UNAUTHORIZED', 'You are not in this room');
+  }
+
+  const room = roomManager.getRoom(session.roomCode);
+  if (!room) {
+    throw appError('ROOM_NOT_FOUND', 'Room not found');
+  }
+
+  const player = room.players.find((p) => p.id === socket.id);
+  if (!player) {
+    throw appError('PLAYER_NOT_FOUND', 'Player not found in room');
+  }
+
+  roomManager.updateSessionActivity(socket.id);
+
+  return { room, player, roomCode: room.code };
+}
+
+/** Per-IP allowance (only active when the server installed the IP limiter) */
+function ipAllows(socket, action) {
+  const limiter = socket.data?.ipLimiter;
+  return !limiter || limiter.allow(socket.data.ip, action);
+}
+
+/** Rematch state for a room, discarding state left over from an older room with the same code */
+function getRematchState(room, create = false) {
+  let state = rematchStates.get(room.code);
+  if (state && state.room !== room) {
+    clearRematchState(room.code);
+    state = undefined;
+  }
+  if (!state && create) {
+    state = { room, requests: new Set(), interval: null };
+    rematchStates.set(room.code, state);
+  }
+  return state;
+}
+
+function clearRematchState(roomCode) {
+  const state = rematchStates.get(roomCode);
+  if (state) {
+    if (state.interval) {
+      clearInterval(state.interval);
+    }
+    rematchStates.delete(roomCode);
+  }
+}
+
+/** IDs of the room's current players who asked for a rematch */
+function rematchVoters(room, state) {
+  return room.players.filter((p) => state.requests.has(p.id)).map((p) => p.id);
+}
+
+/**
+ * Everything that has to happen after a player is gone from a room (they
+ * left, joined another room, or their session expired).
+ * @param {import('socket.io').Server} io
+ * @param {string} roomCode - Room the player was in
+ * @param {string} socketId - The player who is gone
+ * @param {object|null} room - The room afterwards, or null if it was deleted
+ */
+function afterPlayerLeft(io, roomCode, socketId, room) {
+  const gameSession = gameSessionManager.getSession(roomCode);
+
+  // Room is gone: drop everything that belonged to it
+  if (!room) {
+    clearRematchState(roomCode);
+    if (gameSession) {
+      gameSessionManager.deleteSession(roomCode);
+    }
+    return;
+  }
+
+  io.to(roomCode).emit(SOCKET_EVENTS.PLAYER_LEFT, { playerId: socketId, room });
+  io.to(roomCode).emit(SOCKET_EVENTS.ROOM_UPDATED, { room });
+
+  // The game goes on for the others; stop waiting for the player who left
+  if (gameSession && gameSession.hasPlayer(socketId)) {
+    gameSession.removePlayer(socketId);
+
+    if (gameSession.playerData.size === 0) {
+      gameSessionManager.deleteSession(roomCode);
+    } else if (gameSession.phase === 'guessing' && gameSession.isRoundComplete()) {
+      gameSession.clearRoundTimer();
+      emitRoundComplete(io, roomCode, gameSession);
+    } else if (gameSession.phase === 'results' && gameSession.areAllPlayersReady()) {
+      gameSession.clearCountdownInterval();
+      gameSession.clearRoundTimer();
+      io.to(roomCode).emit(SOCKET_EVENTS.ROUND_ALL_READY, {
+        roomCode,
+        nextRound: gameSession.currentRound + 1,
+      });
+      advanceToNextRound(io, roomCode, gameSession);
+    }
+  }
+
+  const rematch = getRematchState(room);
+  if (rematch) {
+    rematch.requests.delete(socketId);
+    if (rematch.requests.size > 0 && room.status === 'finished') {
+      io.to(roomCode).emit('rematch:statusUpdated', {
+        playersReady: rematchVoters(room, rematch),
+        totalPlayers: room.players.length,
+      });
+      maybeStartRematchCountdown(io, room, rematch);
+    }
+  }
+}
+
+/**
+ * Take the socket out of the room it is currently in (if any) and tell the
+ * remaining players. A socket is only ever in one room.
+ * @returns {{room: object|null, wasHost: boolean, roomCode: string}|null}
+ */
+function leaveCurrentRoom(socket, io) {
+  const session = roomManager.getSession(socket.id);
+  if (!session) {
+    return null;
+  }
+
+  const roomCode = session.roomCode;
+  const { room, wasHost } = roomManager.leaveRoom(roomCode, socket.id);
+  roomManager.removeSession(socket.id);
+  socket.leave(roomCode);
+
+  console.log(`[Socket] Player ${socket.id} left room ${roomCode}`);
+
+  afterPlayerLeft(io, roomCode, socket.id, room);
+
+  return { room, wasHost, roomCode };
+}
+
+/**
+ * Give a player their seat back on a new socket. The reconnect token is the
+ * proof of identity; socket IDs are visible to everyone in a room and are
+ * never accepted for this.
+ * @returns {{room: object, player: object}|null}
+ */
+function restorePlayer(socket, io, reconnectToken, roomCode) {
+  if (typeof reconnectToken !== 'string' || reconnectToken.length === 0 || reconnectToken.length > 100) {
+    return null;
+  }
+
+  const tokenOwner = roomManager.getSocketIdForToken(reconnectToken);
+  if (!tokenOwner || roomManager.getSession(tokenOwner)?.roomCode !== roomCode) {
+    return null;
+  }
+
+  // This socket sits in a room under another identity: leave that one properly first
+  if (tokenOwner !== socket.id && roomManager.getSession(socket.id)) {
+    leaveCurrentRoom(socket, io);
+  }
+
+  const restored = roomManager.restoreSession(reconnectToken, socket.id, roomCode);
+  if (!restored) {
+    return null;
+  }
+
+  const { room, player, previousSocketId } = restored;
+
+  if (previousSocketId !== socket.id) {
+    // Carry the player's game and rematch state over to the new socket ID
+    const gameSession = gameSessionManager.getSession(room.code);
+    if (gameSession) {
+      gameSession.renamePlayer(previousSocketId, socket.id);
+    }
+
+    const rematch = getRematchState(room);
+    if (rematch && rematch.requests.delete(previousSocketId)) {
+      rematch.requests.add(socket.id);
+    }
+
+    // The old connection, if it is somehow still open, no longer owns the seat
+    const previousSocket = io.sockets?.sockets?.get(previousSocketId);
+    if (previousSocket) {
+      previousSocket.leave(room.code);
+      previousSocket.disconnect(true);
+    }
+  }
+
+  socket.join(room.code);
+
+  return { room, player };
+}
+
+/** Start the 10-second rematch countdown once every player in the room asked for one */
+function maybeStartRematchCountdown(io, room, rematch) {
+  const roomCode = room.code;
+
+  if (room.players.length === 0 || rematchVoters(room, rematch).length < room.players.length) {
+    return;
+  }
+
+  // Prevent duplicate countdowns
+  if (rematch.interval) {
+    console.log(`[Socket] Countdown already active for room ${roomCode}, ignoring duplicate request`);
+    return;
+  }
+
+  console.log(`[Socket] All players want rematch in room ${roomCode}, starting 10-second countdown...`);
+
+  let countdown = 10;
+
+  // Emit initial countdown
+  io.to(roomCode).emit('rematch:countdownStarted', { countdown });
+
+  rematch.interval = setInterval(() => {
+    // The room was closed or replaced while the countdown ran
+    if (roomManager.getRoom(roomCode) !== room || room.players.length === 0) {
+      clearRematchState(roomCode);
+      return;
+    }
+
+    countdown--;
+
+    if (countdown > 0) {
+      io.to(roomCode).emit('rematch:countdownTick', { countdown });
+      return;
+    }
+
+    clearRematchState(roomCode);
+
+    console.log(`[Socket] Countdown finished, auto-starting new game in room ${roomCode}`);
+
+    // Everyone asked for it, so everyone is ready
+    room.players.forEach((p) => {
+      p.isReady = true;
+    });
+
+    // Same settings as the game that just ended (or the defaults)
+    try {
+      startGame(io, room, room.lastDifficulty || DEFAULT_DIFFICULTY, room.lastTimerDuration || 30);
+    } catch (error) {
+      console.error(`[Socket] Failed to auto-start rematch in room ${roomCode}:`, error);
+    }
+  }, 1000);
+}
+
+/**
+ * Start a game in a room: used by the host's game:start and by the rematch
+ * auto-start, so both get the same events and the same server-side round timer.
+ * Any earlier game session of the room is destroyed first.
+ * @returns {object} The new game session
+ */
+function startGame(io, room, difficulty, timerDuration) {
+  const roomCode = room.code;
+
+  // Select cities based on difficulty
+  const cities = selectRandomCities(difficulty, 5);
+
+  if (cities.length < 5) {
+    throw new Error('Failed to select sufficient cities for game');
+  }
+
+  // Replace any earlier game cleanly so none of its timers keep running
+  if (gameSessionManager.hasSession(roomCode)) {
+    gameSessionManager.deleteSession(roomCode);
+  }
+
+  const gameSession = gameSessionManager.createSession(
+    roomCode,
+    cities,
+    difficulty,
+    timerDuration,
+    room.players
+  );
+
+  room.status = 'playing';
+
+  // Store game settings for rematch
+  room.lastDifficulty = difficulty;
+  room.lastTimerDuration = timerDuration;
+
+  console.log(
+    `[Socket] Game starting in room ${roomCode} with difficulty: ${difficulty}, timer: ${timerDuration}s`
+  );
+
+  // Broadcast game start to all players in the room
+  io.to(roomCode).emit('game:started', {
+    roomCode,
+    difficulty,
+    timerDuration,
+    cities: publicCities(cities),
+    roundNumber: 1,
+    totalRounds: 5,
+  });
+
+  // Start first round immediately
+  const startTime = gameSession.startRound();
+
+  // Emit round:started after a short delay to ensure clients are ready
+  setTimeout(() => {
+    // The game was closed or replaced in the meantime
+    if (gameSessionManager.getSession(roomCode) !== gameSession) {
+      return;
+    }
+
+    io.to(roomCode).emit('round:started', {
+      roundNumber: 1,
+      startTime,
+      timerDuration,
+    });
+
+    // Start server-side timer for auto-completion
+    gameSession.startRoundTimer(() => {
+      handleRoundTimerExpiration(io, roomCode, gameSession);
+    }, timerDuration);
+  }, 100);
+
+  return gameSession;
+}
+
+/**
+ * What clients are told about the cities up front: the prompt only. The
+ * coordinates are the answer and are revealed per round in game:roundComplete.
+ */
+function publicCities(cities) {
+  return cities.map((c) => ({ name: c.name, country: c.country }));
+}
 
 /**
  * Register all socket event handlers for a socket connection
@@ -16,6 +423,48 @@ import { selectRandomCities } from '../../data/cities.js';
  */
 export function registerSocketHandlers(socket, io) {
   const isDev = process.env.NODE_ENV !== 'production';
+
+  // ============================================
+  // Rate limiting (per socket; per IP as a backstop)
+  // ============================================
+
+  const eventBucket = new TokenBucket(LIMITS.eventBurst, LIMITS.eventPerSecond);
+  const createBucket = new TokenBucket(LIMITS.createBurst, LIMITS.createPerSecond);
+  const joinBucket = new TokenBucket(LIMITS.joinBurst, LIMITS.joinPerSecond);
+  let violations = 0;
+
+  socket.use((packet, next) => {
+    const eventName = packet[0];
+    let allowed = eventBucket.take();
+
+    if (allowed && eventName === SOCKET_EVENTS.CREATE_ROOM) {
+      allowed = createBucket.take() && ipAllows(socket, 'create');
+    } else if (
+      allowed &&
+      (eventName === SOCKET_EVENTS.JOIN_ROOM || eventName === SOCKET_EVENTS.RESTORE_SESSION)
+    ) {
+      allowed = joinBucket.take() && ipAllows(socket, 'join');
+    }
+
+    if (allowed) {
+      next();
+      return;
+    }
+
+    violations++;
+    if (violations === 1 || violations % 50 === 0) {
+      console.warn(`[Socket] Rate limit hit by ${socket.id} (${violations} rejected events)`);
+    }
+
+    ack(packet[packet.length - 1], {
+      success: false,
+      error: appError('RATE_LIMITED', 'Too many requests, please slow down'),
+    });
+
+    if (violations > LIMITS.maxViolations) {
+      socket.disconnect(true);
+    }
+  });
 
   // ============================================
   // Connection Health Monitoring
@@ -33,8 +482,9 @@ export function registerSocketHandlers(socket, io) {
     roomManager.updateSessionActivity(socket.id);
 
     // Send pong response
+    const timestamp = Number.isFinite(payload?.timestamp) ? payload.timestamp : Date.now();
     socket.emit(SOCKET_EVENTS.PONG, {
-      timestamp: payload?.timestamp || Date.now(),
+      timestamp,
       serverTime: Date.now(),
     });
   });
@@ -49,14 +499,18 @@ export function registerSocketHandlers(socket, io) {
   socket.on(SOCKET_EVENTS.CREATE_ROOM, (request, callback) => {
     try {
       if (!request?.playerName) {
-        throw { code: 'VALIDATION_ERROR', message: 'Player name is required' };
+        throw appError('VALIDATION_ERROR', 'Player name is required');
       }
 
-      const room = roomManager.createRoom(
-        request.playerName,
-        socket.id,
-        request.maxPlayers || 5
-      );
+      const playerName = cleanPlayerName(request.playerName);
+      if (!playerName) {
+        throw appError('VALIDATION_ERROR', 'Player name must be 1 to 20 characters');
+      }
+
+      // A socket is in one room at a time
+      leaveCurrentRoom(socket, io);
+
+      const room = roomManager.createRoom(playerName, socket.id, request.maxPlayers);
 
       const player = room.players[0];
 
@@ -65,25 +519,19 @@ export function registerSocketHandlers(socket, io) {
 
       console.log(`[Socket] Room created: ${room.code} by ${socket.id} (${player.name})`);
 
-      // Send response to creator
-      const response = { room, player };
-      if (callback) {
+      // Send response to creator (the reconnect token goes to them alone)
+      const response = {
+        room,
+        player,
+        reconnectToken: roomManager.getReconnectToken(socket.id),
+      };
+      if (typeof callback === 'function') {
         callback({ success: true, data: response });
       } else {
         socket.emit(SOCKET_EVENTS.ROOM_CREATED, response);
       }
     } catch (error) {
-      console.error(`[Socket] Error creating room:`, error);
-      const errorResponse = {
-        code: error.code || 'INTERNAL_ERROR',
-        message: error.message || 'Failed to create room',
-      };
-
-      if (callback) {
-        callback({ success: false, error: errorResponse });
-      } else {
-        socket.emit(SOCKET_EVENTS.ROOM_ERROR, errorResponse);
-      }
+      sendError(socket, callback, toClientError(error, 'Failed to create room', 'Error creating room'));
     }
   });
 
@@ -93,26 +541,25 @@ export function registerSocketHandlers(socket, io) {
   socket.on(SOCKET_EVENTS.JOIN_ROOM, (request, callback) => {
     try {
       if (!request?.roomCode || !request?.playerName) {
-        throw {
-          code: 'VALIDATION_ERROR',
-          message: 'Room code and player name are required',
-        };
+        throw appError('VALIDATION_ERROR', 'Room code and player name are required');
+      }
+
+      const roomCode = cleanRoomCode(request.roomCode);
+      if (!roomCode) {
+        throw appError('ROOM_NOT_FOUND', 'Room not found');
+      }
+
+      const playerName = cleanPlayerName(request.playerName);
+      if (!playerName) {
+        throw appError('VALIDATION_ERROR', 'Player name must be 1 to 20 characters');
       }
 
       let room, player;
       let isReconnection = false;
 
-      // Check if this is a reconnection attempt (has previousSocketId)
-      if (request.previousSocketId) {
-        console.log(
-          `[Socket] Attempting to restore session for ${request.previousSocketId} -> ${socket.id}`
-        );
-
-        const restored = roomManager.restoreSession(
-          request.previousSocketId,
-          socket.id,
-          request.roomCode
-        );
+      // Reconnection attempt: the token proves this is the same player
+      if (request.reconnectToken) {
+        const restored = restorePlayer(socket, io, request.reconnectToken, roomCode);
 
         if (restored) {
           room = restored.room;
@@ -127,11 +574,13 @@ export function registerSocketHandlers(socket, io) {
 
       // If not a reconnection or restoration failed, join normally
       if (!isReconnection) {
-        const joinResult = roomManager.joinRoom(
-          request.roomCode,
-          request.playerName,
-          socket.id
-        );
+        // A socket is in one room at a time
+        const current = roomManager.getSession(socket.id);
+        if (current && current.roomCode !== roomCode) {
+          leaveCurrentRoom(socket, io);
+        }
+
+        const joinResult = roomManager.joinRoom(roomCode, playerName, socket.id);
         room = joinResult.room;
         player = joinResult.player;
 
@@ -161,9 +610,14 @@ export function registerSocketHandlers(socket, io) {
         });
       }
 
-      // Send response to joiner
-      const response = { room, player, reconnected: isReconnection };
-      if (callback) {
+      // Send response to joiner (the reconnect token goes to them alone)
+      const response = {
+        room,
+        player,
+        reconnected: isReconnection,
+        reconnectToken: roomManager.getReconnectToken(socket.id),
+      };
+      if (typeof callback === 'function') {
         callback({ success: true, data: response });
       } else {
         socket.emit(SOCKET_EVENTS.ROOM_JOINED, response);
@@ -172,17 +626,7 @@ export function registerSocketHandlers(socket, io) {
       // Broadcast updated room state
       io.to(room.code).emit(SOCKET_EVENTS.ROOM_UPDATED, { room });
     } catch (error) {
-      console.error(`[Socket] Error joining room:`, error);
-      const errorResponse = {
-        code: error.code || 'INTERNAL_ERROR',
-        message: error.message || 'Failed to join room',
-      };
-
-      if (callback) {
-        callback({ success: false, error: errorResponse });
-      } else {
-        socket.emit(SOCKET_EVENTS.ROOM_ERROR, errorResponse);
-      }
+      sendError(socket, callback, toClientError(error, 'Failed to join room', 'Error joining room'));
     }
   });
 
@@ -192,46 +636,22 @@ export function registerSocketHandlers(socket, io) {
   socket.on(SOCKET_EVENTS.LEAVE_ROOM, (request, callback) => {
     try {
       if (!request?.roomCode) {
-        throw { code: 'VALIDATION_ERROR', message: 'Room code is required' };
+        throw appError('VALIDATION_ERROR', 'Room code is required');
       }
 
-      const { room, wasHost } = roomManager.leaveRoom(request.roomCode, socket.id);
-
-      // Clean up game session if exists
-      if (gameSessionManager.hasSession(request.roomCode)) {
-        gameSessionManager.deleteSession(request.roomCode);
+      // Only the room this socket is actually in can be left. Anything else
+      // is a no-op that reveals nothing about other rooms.
+      const session = roomManager.getSession(socket.id);
+      if (!session || session.roomCode !== String(request.roomCode)) {
+        ack(callback, { success: true, data: { wasHost: false, room: null } });
+        return;
       }
 
-      // Leave Socket.IO room
-      socket.leave(request.roomCode);
+      const { room, wasHost } = leaveCurrentRoom(socket, io);
 
-      console.log(`[Socket] Player ${socket.id} left room ${request.roomCode}`);
-
-      // Notify remaining players
-      if (room) {
-        socket.to(request.roomCode).emit(SOCKET_EVENTS.PLAYER_LEFT, {
-          playerId: socket.id,
-          room,
-        });
-
-        io.to(request.roomCode).emit(SOCKET_EVENTS.ROOM_UPDATED, { room });
-      }
-
-      if (callback) {
-        callback({ success: true, data: { wasHost, room } });
-      }
+      ack(callback, { success: true, data: { wasHost, room } });
     } catch (error) {
-      console.error(`[Socket] Error leaving room:`, error);
-      const errorResponse = {
-        code: error.code || 'INTERNAL_ERROR',
-        message: error.message || 'Failed to leave room',
-      };
-
-      if (callback) {
-        callback({ success: false, error: errorResponse });
-      } else {
-        socket.emit(SOCKET_EVENTS.ROOM_ERROR, errorResponse);
-      }
+      sendError(socket, callback, toClientError(error, 'Failed to leave room', 'Error leaving room'));
     }
   });
 
@@ -241,39 +661,33 @@ export function registerSocketHandlers(socket, io) {
   socket.on(SOCKET_EVENTS.PLAYER_READY, (request, callback) => {
     try {
       if (!request?.roomCode || typeof request?.isReady !== 'boolean') {
-        throw { code: 'VALIDATION_ERROR', message: 'Invalid ready request' };
+        throw appError('VALIDATION_ERROR', 'Invalid ready request');
       }
 
-      const room = roomManager.setPlayerReady(request.roomCode, socket.id, request.isReady);
+      const { roomCode } = requireMember(socket, request);
+
+      const room = roomManager.setPlayerReady(roomCode, socket.id, request.isReady);
 
       console.log(
-        `[Socket] Player ${socket.id} ready status: ${request.isReady} in room ${request.roomCode}`
+        `[Socket] Player ${socket.id} ready status: ${request.isReady} in room ${roomCode}`
       );
 
       // Broadcast to all players in room
-      io.to(request.roomCode).emit(SOCKET_EVENTS.PLAYER_READY_CHANGED, {
+      io.to(roomCode).emit(SOCKET_EVENTS.PLAYER_READY_CHANGED, {
         playerId: socket.id,
         isReady: request.isReady,
         room,
       });
 
-      io.to(request.roomCode).emit(SOCKET_EVENTS.ROOM_UPDATED, { room });
+      io.to(roomCode).emit(SOCKET_EVENTS.ROOM_UPDATED, { room });
 
-      if (callback) {
-        callback({ success: true, data: { room } });
-      }
+      ack(callback, { success: true, data: { room } });
     } catch (error) {
-      console.error(`[Socket] Error updating ready status:`, error);
-      const errorResponse = {
-        code: error.code || 'INTERNAL_ERROR',
-        message: error.message || 'Failed to update ready status',
-      };
-
-      if (callback) {
-        callback({ success: false, error: errorResponse });
-      } else {
-        socket.emit(SOCKET_EVENTS.ROOM_ERROR, errorResponse);
-      }
+      sendError(
+        socket,
+        callback,
+        toClientError(error, 'Failed to update ready status', 'Error updating ready status')
+      );
     }
   });
 
@@ -287,119 +701,46 @@ export function registerSocketHandlers(socket, io) {
   socket.on(SOCKET_EVENTS.GAME_START, (request, callback) => {
     try {
       if (!request?.roomCode) {
-        throw { code: 'VALIDATION_ERROR', message: 'Room code is required' };
+        throw appError('VALIDATION_ERROR', 'Room code is required');
       }
 
-      const room = roomManager.getRoom(request.roomCode);
-
-      if (!room) {
-        throw { code: 'ROOM_NOT_FOUND', message: 'Room not found' };
-      }
+      const { room, player, roomCode } = requireMember(socket, request);
 
       // Verify the requester is the host
-      const player = room.players.find((p) => p.id === socket.id);
-      if (!player || !player.isHost) {
-        throw { code: 'UNAUTHORIZED', message: 'Only the host can start the game' };
+      if (!player.isHost) {
+        throw appError('UNAUTHORIZED', 'Only the host can start the game');
       }
 
       // Verify all players are ready
       const allReady = room.players.every((p) => p.isReady);
       if (!allReady) {
-        throw {
-          code: 'VALIDATION_ERROR',
-          message: 'All players must be ready before starting',
-        };
+        throw appError('VALIDATION_ERROR', 'All players must be ready before starting');
       }
 
       // Validate timer duration
       const timerDuration = request.timerDuration || 30;
-      if (![15, 30, 45, 60].includes(timerDuration)) {
-        throw {
-          code: 'VALIDATION_ERROR',
-          message: 'Timer duration must be 15, 30, 45, or 60 seconds',
-        };
+      if (!ALLOWED_TIMER_DURATIONS.includes(timerDuration)) {
+        throw appError('VALIDATION_ERROR', 'Timer duration must be 15, 30, 45, or 60 seconds');
       }
 
-      // Select cities based on difficulty
-      const difficulty = request.difficulty || 'medium';
-      const cities = selectRandomCities(difficulty, 5);
-
-      if (cities.length < 5) {
-        throw {
-          code: 'INTERNAL_ERROR',
-          message: 'Failed to select sufficient cities for game',
-        };
+      // Validate difficulty
+      const difficulty = request.difficulty || DEFAULT_DIFFICULTY;
+      if (typeof difficulty !== 'string' || !Object.hasOwn(DIFFICULTY_LEVELS, difficulty)) {
+        throw appError('VALIDATION_ERROR', 'Difficulty must be easy, medium, or hard');
       }
 
-      // Create game session
-      const gameSession = gameSessionManager.createSession(
-        request.roomCode,
-        cities,
-        difficulty,
-        timerDuration,
-        room.players
-      );
-
-      // Update room status to 'playing'
-      room.status = 'playing';
-
-      // Store game settings for rematch
-      room.lastDifficulty = difficulty;
-      room.lastTimerDuration = timerDuration;
-
-      console.log(
-        `[Socket] Game starting in room ${request.roomCode} with difficulty: ${difficulty}, timer: ${timerDuration}s`
-      );
-
-      // Broadcast game start to all players in the room with cities
-      io.to(request.roomCode).emit('game:started', {
-        roomCode: request.roomCode,
-        difficulty,
-        timerDuration,
-        cities: cities.map(c => ({
-          name: c.name,
-          country: c.country,
-          latitude: c.latitude,
-          longitude: c.longitude,
-        })),
-        roundNumber: 1,
-        totalRounds: 5,
-      });
-
-      // Start first round immediately
-      const startTime = gameSession.startRound();
-
-      // Emit round:started after a short delay to ensure clients are ready
-      setTimeout(() => {
-        const currentRound = 1;
-
-        io.to(request.roomCode).emit('round:started', {
-          roundNumber: currentRound,
-          startTime,
-          timerDuration: timerDuration,
-        });
-
-        // Start server-side timer for auto-completion
-        gameSession.startRoundTimer(() => {
-          handleRoundTimerExpiration(io, request.roomCode, gameSession);
-        }, timerDuration);
-      }, 100);
-
-      if (callback) {
-        callback({ success: true, data: { room } });
+      // One game per room at a time
+      const previousSession = gameSessionManager.getSession(roomCode);
+      if (previousSession && room.status === 'playing' && previousSession.phase !== 'finished') {
+        throw appError('GAME_IN_PROGRESS', 'A game is already in progress');
       }
+      clearRematchState(roomCode);
+
+      startGame(io, room, difficulty, timerDuration);
+
+      ack(callback, { success: true, data: { room } });
     } catch (error) {
-      console.error(`[Socket] Error starting game:`, error);
-      const errorResponse = {
-        code: error.code || 'INTERNAL_ERROR',
-        message: error.message || 'Failed to start game',
-      };
-
-      if (callback) {
-        callback({ success: false, error: errorResponse });
-      } else {
-        socket.emit(SOCKET_EVENTS.ROOM_ERROR, errorResponse);
-      }
+      sendError(socket, callback, toClientError(error, 'Failed to start game', 'Error starting game'));
     }
   });
 
@@ -409,29 +750,49 @@ export function registerSocketHandlers(socket, io) {
   socket.on(SOCKET_EVENTS.GAME_GUESS_SUBMITTED, (request, callback) => {
     try {
       if (!request?.roomCode || !request?.guess) {
-        throw { code: 'VALIDATION_ERROR', message: 'Room code and guess are required' };
+        throw appError('VALIDATION_ERROR', 'Room code and guess are required');
       }
 
-      const gameSession = gameSessionManager.getSession(request.roomCode);
+      const { roomCode } = requireMember(socket, request);
+
+      const gameSession = gameSessionManager.getSession(roomCode);
 
       if (!gameSession) {
-        throw { code: 'GAME_NOT_FOUND', message: 'Game session not found' };
+        throw appError('GAME_NOT_FOUND', 'Game session not found');
+      }
+
+      // Only players of this game, once per round, while the round is open
+      if (!gameSession.hasPlayer(socket.id)) {
+        throw appError('UNAUTHORIZED', 'You are not a player in this game');
+      }
+
+      if (gameSession.phase !== 'guessing') {
+        throw appError('VALIDATION_ERROR', 'This round is not open for guesses');
+      }
+
+      if (gameSession.hasGuessed(socket.id)) {
+        throw appError('VALIDATION_ERROR', 'You already submitted a guess for this round');
+      }
+
+      const guess = cleanGuess(request.guess);
+      if (!guess) {
+        throw appError('VALIDATION_ERROR', 'Guess must have a valid latitude and longitude');
       }
 
       // Add guess to session
       const result = gameSession.addGuess(
         socket.id,
-        request.guess,
-        request.timestamp || Date.now()
+        guess,
+        Number.isFinite(request.timestamp) ? request.timestamp : Date.now()
       );
 
       console.log(
-        `[Socket] Player ${socket.id} submitted guess in room ${request.roomCode}: ${result.distance}km, ${result.score} points`
+        `[Socket] Player ${socket.id} submitted guess in room ${roomCode}: ${result.distance}km, ${result.score} points`
       );
 
       // Broadcast that player has guessed (without revealing guess location)
       const playerData = gameSession.playerData.get(socket.id);
-      io.to(request.roomCode).emit('game:player_guessed', {
+      io.to(roomCode).emit('game:player_guessed', {
         playerId: socket.id,
         playerName: playerData?.name || 'Unknown',
         hasGuessed: true,
@@ -439,34 +800,29 @@ export function registerSocketHandlers(socket, io) {
 
       // Check if round is complete (all players guessed)
       if (result.isRoundComplete) {
-        console.log(`[Socket] All players guessed in room ${request.roomCode}, showing results immediately`);
+        console.log(`[Socket] All players guessed in room ${roomCode}, showing results immediately`);
 
         // Clear the timer since all players submitted
         gameSession.clearRoundTimer();
 
         // Emit round complete immediately
-        emitRoundComplete(io, request.roomCode, gameSession);
+        emitRoundComplete(io, roomCode, gameSession);
       }
 
-      if (callback) {
-        callback({
-          success: true,
-          data: {
-            distance: result.distance,
-            score: result.score,
-          },
-        });
-      }
+      ack(callback, {
+        success: true,
+        data: {
+          distance: result.distance,
+          score: result.score,
+        },
+      });
     } catch (error) {
-      console.error(`[Socket] Error submitting guess:`, error);
-      const errorResponse = {
-        code: error.code || 'INTERNAL_ERROR',
-        message: error.message || 'Failed to submit guess',
-      };
-
-      if (callback) {
-        callback({ success: false, error: errorResponse });
-      }
+      sendError(
+        socket,
+        callback,
+        toClientError(error, 'Failed to submit guess', 'Error submitting guess'),
+        { emitFallback: false }
+      );
     }
   });
 
@@ -475,68 +831,68 @@ export function registerSocketHandlers(socket, io) {
    */
   socket.on(SOCKET_EVENTS.ROUND_PLAYER_READY, (request, callback) => {
     try {
-      if (!request?.roomCode || !request?.playerId) {
-        throw { code: 'VALIDATION_ERROR', message: 'Room code and player ID are required' };
+      if (!request?.roomCode) {
+        throw appError('VALIDATION_ERROR', 'Room code is required');
       }
 
-      const gameSession = gameSessionManager.getSession(request.roomCode);
+      const { roomCode } = requireMember(socket, request);
+
+      const gameSession = gameSessionManager.getSession(roomCode);
 
       if (!gameSession) {
-        throw { code: 'GAME_NOT_FOUND', message: 'Game session not found' };
+        throw appError('GAME_NOT_FOUND', 'Game session not found');
       }
 
-      // Validate that player is in the game session
-      if (!gameSession.playerData.has(request.playerId)) {
-        throw { code: 'PLAYER_NOT_FOUND', message: 'Player not found in this game session' };
+      // The player is always the calling socket; a playerId in the payload is ignored
+      const playerId = socket.id;
+      if (!gameSession.hasPlayer(playerId)) {
+        throw appError('PLAYER_NOT_FOUND', 'Player not found in this game session');
+      }
+
+      // "Continue" only exists while results are showing
+      if (gameSession.phase !== 'results') {
+        throw appError('VALIDATION_ERROR', 'There are no round results to continue from');
       }
 
       // Mark player as ready
-      gameSession.markPlayerReady(request.playerId);
+      gameSession.markPlayerReady(playerId);
 
       const readyStatus = gameSession.getReadyStatus();
 
       console.log(
-        `[Socket] Player ${request.playerId} ready for next round in room ${request.roomCode} (${readyStatus.readyCount}/${readyStatus.totalPlayers})`
+        `[Socket] Player ${playerId} ready for next round in room ${roomCode} (${readyStatus.readyCount}/${readyStatus.totalPlayers})`
       );
 
       // Send response to requesting player
-      if (callback) {
-        callback({
-          success: true,
-          data: readyStatus,
-        });
-      }
+      ack(callback, {
+        success: true,
+        data: readyStatus,
+      });
 
       // Check if all players are ready
       if (gameSession.areAllPlayersReady()) {
-        console.log(`[Socket] All players ready in room ${request.roomCode}, advancing to next round`);
-        console.log(`[Socket] Current round: ${gameSession.currentRound}, Total rounds: ${gameSession.totalRounds}`);
+        console.log(`[Socket] All players ready in room ${roomCode}, advancing to next round`);
 
         // Clear any existing countdown interval and timer
         gameSession.clearCountdownInterval();
         gameSession.clearRoundTimer();
 
         // Emit round:all_ready to all players
-        io.to(request.roomCode).emit(SOCKET_EVENTS.ROUND_ALL_READY, {
-          roomCode: request.roomCode,
+        io.to(roomCode).emit(SOCKET_EVENTS.ROUND_ALL_READY, {
+          roomCode,
           nextRound: gameSession.currentRound + 1,
         });
 
-        console.log(`[Socket] About to call advanceToNextRound for room ${request.roomCode}`);
-
         // Advance to next round or complete game
-        advanceToNextRound(io, request.roomCode, gameSession);
+        advanceToNextRound(io, roomCode, gameSession);
       }
     } catch (error) {
-      console.error(`[Socket] Error handling round:player_ready:`, error);
-      const errorResponse = {
-        code: error.code || 'INTERNAL_ERROR',
-        message: error.message || 'Failed to mark player ready',
-      };
-
-      if (callback) {
-        callback({ success: false, error: errorResponse });
-      }
+      sendError(
+        socket,
+        callback,
+        toClientError(error, 'Failed to mark player ready', 'Error handling round:player_ready'),
+        { emitFallback: false }
+      );
     }
   });
 
@@ -546,155 +902,42 @@ export function registerSocketHandlers(socket, io) {
   socket.on('game:rematchRequest', (request, callback) => {
     try {
       if (!request?.roomCode) {
-        throw { code: 'VALIDATION_ERROR', message: 'Room code is required' };
+        throw appError('VALIDATION_ERROR', 'Room code is required');
       }
 
-      const room = roomManager.getRoom(request.roomCode);
+      const { room, roomCode } = requireMember(socket, request);
 
-      if (!room) {
-        throw { code: 'ROOM_NOT_FOUND', message: 'Room not found' };
+      // A rematch can only be asked for once the game is over
+      if (room.status !== 'finished') {
+        throw appError('VALIDATION_ERROR', 'A rematch can only be requested after the game has finished');
       }
 
-      // Track rematch requests in room metadata
-      if (!room.rematchRequests) {
-        room.rematchRequests = new Set();
-      }
+      const rematch = getRematchState(room, true);
+      rematch.requests.add(socket.id);
 
-      room.rematchRequests.add(socket.id);
+      const voters = rematchVoters(room, rematch);
 
       console.log(
-        `[Socket] Player ${socket.id} requested rematch in room ${request.roomCode} (${room.rematchRequests.size}/${room.players.length})`
+        `[Socket] Player ${socket.id} requested rematch in room ${roomCode} (${voters.length}/${room.players.length})`
       );
 
       // Broadcast updated rematch status
-      io.to(request.roomCode).emit('rematch:statusUpdated', {
-        playersReady: Array.from(room.rematchRequests),
+      io.to(roomCode).emit('rematch:statusUpdated', {
+        playersReady: voters,
         totalPlayers: room.players.length,
       });
 
-      // Check if all players want rematch
-      if (room.rematchRequests.size >= room.players.length) {
-        // Prevent duplicate countdowns
-        if (room.rematchCountdownActive) {
-          console.log(`[Socket] Countdown already active for room ${request.roomCode}, ignoring duplicate request`);
-          return;
-        }
+      // Start the countdown once all players want a rematch
+      maybeStartRematchCountdown(io, room, rematch);
 
-        console.log(`[Socket] All players want rematch in room ${request.roomCode}, starting 10-second countdown...`);
-
-        // Mark countdown as active
-        room.rematchCountdownActive = true;
-
-        // Clear any existing interval
-        if (room.rematchInterval) {
-          clearInterval(room.rematchInterval);
-        }
-
-        // Start 10-second countdown
-        let countdown = 10;
-
-        // Emit initial countdown
-        io.to(request.roomCode).emit('rematch:countdownStarted', {
-          countdown,
-        });
-        console.log(`[Socket] Countdown tick: ${countdown}s`);
-
-        room.rematchInterval = setInterval(() => {
-          countdown--;
-          console.log(`[Socket] Countdown tick: ${countdown}s`);
-
-          if (countdown > 0) {
-            io.to(request.roomCode).emit('rematch:countdownTick', {
-              countdown,
-            });
-          } else {
-            clearInterval(room.rematchInterval);
-            room.rematchInterval = null;
-            room.rematchCountdownActive = false;
-
-            console.log(`[Socket] Countdown finished, auto-starting new game in room ${request.roomCode}`);
-
-            // Clean up old game session
-            if (gameSessionManager.hasSession(request.roomCode)) {
-              gameSessionManager.deleteSession(request.roomCode);
-            }
-
-            // Reset room state
-            room.status = 'playing';
-            room.rematchRequests.clear();
-            room.players.forEach((p) => {
-              p.isReady = true; // Mark all as ready for auto-start
-            });
-
-            // Get game settings from room metadata (or use defaults)
-            const difficulty = room.lastDifficulty || 'medium';
-            const timerDuration = room.lastTimerDuration || 30;
-
-            // Select new cities
-            const cities = selectRandomCities(difficulty, 5);
-
-            // Create new game session
-            const gameSession = gameSessionManager.createSession(
-              request.roomCode,
-              cities,
-              difficulty,
-              timerDuration,
-              room.players
-            );
-
-            console.log(
-              `[Socket] Auto-starting game in room ${request.roomCode} with difficulty: ${difficulty}, timer: ${timerDuration}s`
-            );
-
-            // Broadcast game start to all players
-            io.to(request.roomCode).emit('game:started', {
-              roomCode: request.roomCode,
-              difficulty,
-              timerDuration,
-              cities: cities.map(c => ({
-                name: c.name,
-                country: c.country,
-                latitude: c.latitude,
-                longitude: c.longitude,
-              })),
-              roundNumber: 1,
-              totalRounds: 5,
-            });
-
-            // Start first round immediately
-            const startTime = gameSession.startRound();
-
-            const currentRound = 1;
-
-            // Broadcast round start with timer
-            io.to(request.roomCode).emit('game:roundStarted', {
-              roundNumber: currentRound,
-              totalRounds: 5,
-              city: {
-                name: cities[currentRound - 1].name,
-                country: cities[currentRound - 1].country,
-              },
-              startTime,
-              timerDuration: timerDuration,
-            });
-          }
-        }, 1000);
-      }
-
-      if (callback) {
-        callback({ success: true });
-      }
+      ack(callback, { success: true });
     } catch (error) {
-      console.error(`[Socket] Error handling rematch request:`, error);
-      if (callback) {
-        callback({
-          success: false,
-          error: {
-            code: error.code || 'INTERNAL_ERROR',
-            message: error.message || 'Failed to process rematch request',
-          },
-        });
-      }
+      sendError(
+        socket,
+        callback,
+        toClientError(error, 'Failed to process rematch request', 'Error handling rematch request'),
+        { emitFallback: false }
+      );
     }
   });
 
@@ -703,57 +946,42 @@ export function registerSocketHandlers(socket, io) {
    */
   socket.on(SOCKET_EVENTS.RESTORE_SESSION, (request, callback) => {
     try {
-      if (!request?.previousSocketId || !request?.roomCode) {
-        throw {
-          code: 'VALIDATION_ERROR',
-          message: 'Previous socket ID and room code are required',
-        };
+      if (!request?.reconnectToken || !request?.roomCode) {
+        throw appError('VALIDATION_ERROR', 'Reconnect token and room code are required');
       }
 
-      const result = roomManager.restoreSession(
-        request.previousSocketId,
-        socket.id,
-        request.roomCode
-      );
+      const roomCode = cleanRoomCode(request.roomCode);
+      const result = roomCode ? restorePlayer(socket, io, request.reconnectToken, roomCode) : null;
 
       if (!result) {
-        throw {
-          code: 'UNAUTHORIZED',
-          message: 'Session not found or expired',
-        };
+        throw appError('UNAUTHORIZED', 'Session not found or expired');
       }
 
       const { room, player } = result;
 
-      // Join Socket.IO room
-      socket.join(room.code);
-
-      console.log(
-        `[Socket] Session restored for ${socket.id} (was ${request.previousSocketId}) in room ${room.code}`
-      );
+      console.log(`[Socket] Session restored for ${socket.id} in room ${room.code}`);
 
       // Broadcast to other players that player reconnected
       socket.to(room.code).emit(SOCKET_EVENTS.ROOM_UPDATED, { room });
 
       // Send response to reconnected player
-      const response = { room, player, reconnected: true };
-      if (callback) {
+      const response = {
+        room,
+        player,
+        reconnected: true,
+        reconnectToken: roomManager.getReconnectToken(socket.id),
+      };
+      if (typeof callback === 'function') {
         callback({ success: true, data: response });
       } else {
         socket.emit(SOCKET_EVENTS.SESSION_RESTORED, response);
       }
     } catch (error) {
-      console.error(`[Socket] Error restoring session:`, error);
-      const errorResponse = {
-        code: error.code || 'INTERNAL_ERROR',
-        message: error.message || 'Failed to restore session',
-      };
-
-      if (callback) {
-        callback({ success: false, error: errorResponse });
-      } else {
-        socket.emit(SOCKET_EVENTS.ROOM_ERROR, errorResponse);
-      }
+      sendError(
+        socket,
+        callback,
+        toClientError(error, 'Failed to restore session', 'Error restoring session')
+      );
     }
   });
 
@@ -772,6 +1000,9 @@ export function registerSocketHandlers(socket, io) {
 
     if (session) {
       const room = roomManager.getRoom(session.roomCode);
+
+      // The reconnection window starts now
+      roomManager.updateSessionActivity(socket.id);
 
       // Don't immediately remove player - keep session for potential reconnection
       console.log(
@@ -803,11 +1034,30 @@ export function registerSocketHandlers(socket, io) {
 }
 
 /**
+ * Connect the room manager's background cleanup to the live server: players
+ * who are connected never expire, and the room is told when cleanup removes
+ * someone whose reconnection window ran out.
+ * @param {import('socket.io').Server} io - Socket.IO server instance
+ */
+export function attachRoomCleanup(io) {
+  roomManager.setConnectionChecker((socketId) => io.sockets.sockets.has(socketId));
+  roomManager.setPlayerRemovedHandler((roomCode, socketId, room) => {
+    afterPlayerLeft(io, roomCode, socketId, room);
+  });
+}
+
+/**
  * Helper: Emit round complete event
  */
 function emitRoundComplete(io, roomCode, gameSession) {
+  // Only an open round of the room's current game can be completed, and only once
+  if (gameSessionManager.getSession(roomCode) !== gameSession || gameSession.phase !== 'guessing') {
+    return;
+  }
+
   // Auto-submit any missing guesses
   gameSession.autoSubmitMissingGuesses();
+  gameSession.beginResults();
 
   // Calculate results
   const roundResults = gameSession.calculateRoundResults();
@@ -867,8 +1117,6 @@ function startAutoAdvanceCountdown(io, roomCode, gameSession) {
         console.log(`[Countdown] All players already ready in room ${roomCode}`);
       }
 
-      console.log(`[Countdown] About to call advanceToNextRound for room ${roomCode}`);
-
       // Advance to next round or complete game
       advanceToNextRound(io, roomCode, gameSession);
       return;
@@ -883,12 +1131,18 @@ function startAutoAdvanceCountdown(io, roomCode, gameSession) {
  * Helper: Advance to next round or complete game
  */
 function advanceToNextRound(io, roomCode, gameSession) {
+  // Only from the results screen of the room's current game
+  if (gameSessionManager.getSession(roomCode) !== gameSession || gameSession.phase !== 'results') {
+    return;
+  }
+
   console.log(`[advanceToNextRound] Called for room ${roomCode}, current round: ${gameSession.currentRound}, total: ${gameSession.totalRounds}`);
 
   // Check if game is complete
   if (gameSession.currentRound >= gameSession.totalRounds) {
     // Game complete
     console.log(`[advanceToNextRound] Game complete for room ${roomCode}`);
+    gameSession.finish();
     const { finalStandings, winner } = gameSession.getFinalStandings();
 
     io.to(roomCode).emit(SOCKET_EVENTS.GAME_COMPLETE, {
@@ -909,11 +1163,6 @@ function advanceToNextRound(io, roomCode, gameSession) {
     const currentCity = gameSession.getCurrentCity();
 
     console.log(`[advanceToNextRound] Emitting round:started for round ${gameSession.currentRound}, city: ${currentCity.name}`);
-    console.log(`[advanceToNextRound] Payload:`, {
-      roundNumber: gameSession.currentRound,
-      startTime,
-      timerDuration: gameSession.timerDuration,
-    });
 
     io.to(roomCode).emit('round:started', {
       roundNumber: gameSession.currentRound,
