@@ -93,7 +93,7 @@ export default function MainMenu({ onSinglePlayer, onMultiplayer, onPaintTheMap,
           rel="noopener noreferrer"
           className="underline-offset-2 transition-colors hover:text-ink hover:underline"
         >
-          <span aria-hidden="true">☕</span> Support
+          <span aria-hidden="true">☕</span> Show your support
         </a>
       </p>
     </AtlasScreen>
